@@ -1,0 +1,45 @@
+{
+  "title": "Puma Product Scraper",
+  "description": "Extract Puma product listings from category, tag, search, or country listing URLs.",
+  "type": "object",
+  "schemaVersion": 1,
+  "properties": {
+    "start_url": {
+      "title": "Puma URL",
+      "type": "string",
+      "description": "Any Puma listing URL. Examples: category, search, tag, or country-level URL.",
+      "editor": "textfield",
+      "prefill": "https://us.puma.com/us/en/men/shoes"
+    },
+    "results_wanted": {
+      "title": "Results wanted",
+      "type": "integer",
+      "description": "Maximum number of products to collect.",
+      "minimum": 1,
+      "default": 20,
+      "prefill": 20,
+      "editor": "number"
+    },
+    "page_size": {
+      "title": "Page size",
+      "type": "integer",
+      "description": "Number of products requested per page.",
+      "minimum": 1,
+      "maximum": 48,
+      "default": 24,
+      "prefill": 24,
+      "editor": "number"
+    },
+    "proxyConfiguration": {
+      "title": "Proxy configuration",
+      "type": "object",
+      "description": "Use Apify Proxy if your IP gets rate-limited.",
+      "editor": "proxy",
+      "default": {
+        "useApifyProxy": false
+      }
+    }
+  },
+  "required": [],
+  "additionalProperties": false
+}

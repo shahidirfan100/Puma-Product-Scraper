@@ -1,0 +1,201 @@
+{
+  "actorSpecification": 1,
+  "fields": {
+    "product_id": {
+      "title": "Product ID",
+      "type": "string",
+      "description": "Product variant identifier."
+    },
+    "variant_id": {
+      "title": "Variant ID",
+      "type": "string",
+      "description": "Variant identifier."
+    },
+    "master_id": {
+      "title": "Master ID",
+      "type": "string",
+      "description": "Master product identifier."
+    },
+    "name": {
+      "title": "Product Name",
+      "type": "string",
+      "description": "Product title."
+    },
+    "brand": {
+      "title": "Brand",
+      "type": "string",
+      "description": "Product brand."
+    },
+    "color_name": {
+      "title": "Color",
+      "type": "string",
+      "description": "Color name."
+    },
+    "price_regular": {
+      "title": "Regular Price",
+      "type": "number",
+      "description": "Regular product price."
+    },
+    "price_sale": {
+      "title": "Sale Price",
+      "type": "number",
+      "description": "Current sale price."
+    },
+    "rating": {
+      "title": "Rating",
+      "type": "number",
+      "description": "Average product rating."
+    },
+    "review_count": {
+      "title": "Review Count",
+      "type": "number",
+      "description": "Number of product reviews."
+    },
+    "product_url": {
+      "title": "Product URL",
+      "type": "string",
+      "description": "Product page URL."
+    },
+    "image_url": {
+      "title": "Image URL",
+      "type": "string",
+      "description": "Main product image."
+    },
+    "category_name": {
+      "title": "Category",
+      "type": "string",
+      "description": "Category name."
+    },
+    "scraped_at": {
+      "title": "Scraped At",
+      "type": "string",
+      "description": "Timestamp when the record was scraped."
+    }
+  },
+  "views": {
+    "overview": {
+      "title": "Overview",
+      "transformation": {
+        "fields": [
+          "product_id",
+          "name",
+          "brand",
+          "color_name",
+          "price_regular",
+          "price_sale",
+          "rating",
+          "review_count",
+          "product_url",
+          "image_url",
+          "category_name",
+          "scraped_at"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "product_id": {
+            "label": "Product ID",
+            "format": "text"
+          },
+          "name": {
+            "label": "Name",
+            "format": "text"
+          },
+          "brand": {
+            "label": "Brand",
+            "format": "text"
+          },
+          "color_name": {
+            "label": "Color",
+            "format": "text"
+          },
+          "price_regular": {
+            "label": "Regular Price",
+            "format": "number"
+          },
+          "price_sale": {
+            "label": "Sale Price",
+            "format": "number"
+          },
+          "rating": {
+            "label": "Rating",
+            "format": "number"
+          },
+          "review_count": {
+            "label": "Reviews",
+            "format": "number"
+          },
+          "product_url": {
+            "label": "URL",
+            "format": "link"
+          },
+          "image_url": {
+            "label": "Image",
+            "format": "image"
+          },
+          "category_name": {
+            "label": "Category",
+            "format": "text"
+          },
+          "scraped_at": {
+            "label": "Scraped At",
+            "format": "date"
+          }
+        }
+      }
+    },
+    "pricing": {
+      "title": "Pricing",
+      "transformation": {
+        "fields": [
+          "product_id",
+          "name",
+          "price_regular",
+          "price_sale",
+          "price_promotion",
+          "price_best",
+          "color_name",
+          "orderable"
+        ]
+      },
+      "display": {
+        "component": "table",
+        "properties": {
+          "product_id": {
+            "label": "Product ID",
+            "format": "text"
+          },
+          "name": {
+            "label": "Name",
+            "format": "text"
+          },
+          "price_regular": {
+            "label": "Regular",
+            "format": "number"
+          },
+          "price_sale": {
+            "label": "Sale",
+            "format": "number"
+          },
+          "price_promotion": {
+            "label": "Promotion",
+            "format": "number"
+          },
+          "price_best": {
+            "label": "Best Price",
+            "format": "number"
+          },
+          "color_name": {
+            "label": "Color",
+            "format": "text"
+          },
+          "orderable": {
+            "label": "Orderable",
+            "format": "text"
+          }
+        }
+      }
+    }
+  }
+}
