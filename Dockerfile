@@ -7,7 +7,7 @@ WORKDIR /home/app
 USER app
 
 COPY --chown=app:app package*.json ./
-RUN npm i --omit=dev && rm -r ~/.npm || true
+RUN npm install --omit=dev && npm cache clean --force
 
 COPY --chown=app:app . ./
 
