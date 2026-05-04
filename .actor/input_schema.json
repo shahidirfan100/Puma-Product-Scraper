@@ -20,14 +20,13 @@
       "prefill": 20,
       "editor": "number"
     },
-    "page_size": {
-      "title": "Page size",
+    "max_pages": {
+      "title": "Max pages",
       "type": "integer",
-      "description": "Number of products requested per page.",
+      "description": "Maximum number of pagination pages to crawl.",
       "minimum": 1,
-      "maximum": 48,
-      "default": 24,
-      "prefill": 24,
+      "default": 1,
+      "prefill": 1,
       "editor": "number"
     },
     "proxyConfiguration": {

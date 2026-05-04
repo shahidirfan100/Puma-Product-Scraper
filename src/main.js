@@ -1,10 +1,11 @@
+import { existsSync, readFileSync } from 'node:fs';
+
 import { Actor, log } from 'apify';
 import { gotScraping } from 'got-scraping';
-import { existsSync, readFileSync } from 'node:fs';
 
 const DEFAULT_START_URL = 'https://us.puma.com/us/en/men/shoes';
 const DEFAULT_RESULTS_WANTED = 20;
-const DEFAULT_PAGE_SIZE = 24;
+const DEFAULT_MAX_PAGES = 1;
 const DEFAULT_ORIGIN = 'https://us.puma.com';
 const DEFAULT_CATEGORY_PATH = '/men/shoes';
 const DEFAULT_SEARCH_SORT = 'default';
@@ -12,6 +13,7 @@ const MAX_SEARCH_TERM_LENGTH = 40;
 const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0';
 const GRAPHQL_CLIENT_NAME = 'nitro-fe';
 const GRAPHQL_CLIENT_VERSION = '5050c04b52ebc1f4eb114509fb33d303b5172b81';
+const GRAPHQL_HEADER_PROFILES = ['full', 'noClientMeta', 'minimal'];
 
 const GUEST_LOGON_QUERY = `
 mutation GuestLogon {
@@ -460,6 +462,7 @@ const parsePumaContext = (startUrlInput) => {
     const searchLocationFromQuery = (urlObject.searchParams.get('location') || '').trim();
     const searchSort = (urlObject.searchParams.get('sort') || '').trim();
     const searchLocation = searchLocationFromQuery || toSearchLocation(searchTerm);
+    const derivedPathSearchTerm = normalizeSearchTerm(listingSegments.join(' '));
 
     return {
         origin: urlObject.origin,
@@ -470,6 +473,7 @@ const parsePumaContext = (startUrlInput) => {
         endpoint: `${urlObject.origin}/api/graphql`,
         categoryPath,
         searchTerm: searchTerm || undefined,
+        derivedPathSearchTerm: derivedPathSearchTerm || undefined,
         searchLocation,
         searchSort: searchSort || DEFAULT_SEARCH_SORT,
         prefersSearchMode: Boolean(searchTerm) || isSearchPath,
@@ -515,8 +519,6 @@ const buildHeaders = (context, operationName, tokenPayload) => {
         accept: 'application/graphql-response+json, application/graphql+json, application/json',
         'content-type': 'application/json',
         'x-operation-name': operationName,
-        'x-graphql-client-name': GRAPHQL_CLIENT_NAME,
-        'x-graphql-client-version': GRAPHQL_CLIENT_VERSION,
         locale: context.locale,
         'puma-request-source': 'web',
         referer: context.startUrl,
@@ -529,6 +531,28 @@ const buildHeaders = (context, operationName, tokenPayload) => {
     if (tokenPayload?.customerContext?.hashKey) headers['customer-group'] = tokenPayload.customerContext.hashKey;
 
     return headers;
+};
+
+const buildHeadersByProfile = (context, operationName, tokenPayload, profile) => {
+    const headers = buildHeaders(context, operationName, tokenPayload);
+
+    if (profile === 'full') {
+        headers['x-graphql-client-name'] = GRAPHQL_CLIENT_NAME;
+        headers['x-graphql-client-version'] = GRAPHQL_CLIENT_VERSION;
+        return headers;
+    }
+
+    if (profile === 'noClientMeta') {
+        return headers;
+    }
+
+    return {
+        accept: 'application/json',
+        'content-type': 'application/json',
+        authorization: headers.authorization,
+        referer: headers.referer,
+        'user-agent': headers['user-agent'],
+    };
 };
 
 const graphqlRequest = async ({ endpoint, headers, payload, proxyConfiguration }) => {
@@ -559,10 +583,36 @@ const graphqlRequest = async ({ endpoint, headers, payload, proxyConfiguration }
 const extractErrorCodes = (errors) =>
     Array.isArray(errors) ? errors.map((error) => error?.extensions?.code || error?.message).filter(Boolean) : [];
 
+const graphqlRequestWithAutoHeaders = async ({
+    context,
+    operationName,
+    tokenPayload,
+    payload,
+    proxyConfiguration,
+}) => {
+    let lastError;
+
+    for (const profile of GRAPHQL_HEADER_PROFILES) {
+        try {
+            return await graphqlRequest({
+                endpoint: context.endpoint,
+                headers: buildHeadersByProfile(context, operationName, tokenPayload, profile),
+                payload,
+                proxyConfiguration,
+            });
+        } catch (error) {
+            lastError = error;
+            log.warning(`GraphQL call "${operationName}" failed with header profile "${profile}": ${error.message}`);
+        }
+    }
+
+    throw lastError || new Error(`GraphQL call "${operationName}" failed.`);
+};
+
 const fetchGuestToken = ({ context, proxyConfiguration }) =>
-    graphqlRequest({
-        endpoint: context.endpoint,
-        headers: buildHeaders(context, 'GuestLogon'),
+    graphqlRequestWithAutoHeaders({
+        context,
+        operationName: 'GuestLogon',
         payload: {
             operationName: 'GuestLogon',
             query: GUEST_LOGON_QUERY,
@@ -572,9 +622,10 @@ const fetchGuestToken = ({ context, proxyConfiguration }) =>
     });
 
 const fetchCategoryPage = ({ context, tokenPayload, categoryPath, offset, limit, proxyConfiguration }) =>
-    graphqlRequest({
-        endpoint: context.endpoint,
-        headers: buildHeaders(context, 'CategoryPLP', tokenPayload),
+    graphqlRequestWithAutoHeaders({
+        context,
+        operationName: 'CategoryPLP',
+        tokenPayload,
         payload: {
             operationName: 'CategoryPLP',
             query: CATEGORY_PLP_QUERY,
@@ -589,9 +640,10 @@ const fetchCategoryPage = ({ context, tokenPayload, categoryPath, offset, limit,
     });
 
 const fetchSearchPage = ({ context, tokenPayload, searchTerm, offset, limit, proxyConfiguration }) =>
-    graphqlRequest({
-        endpoint: context.endpoint,
-        headers: buildHeaders(context, 'ProductSearch', tokenPayload),
+    graphqlRequestWithAutoHeaders({
+        context,
+        operationName: 'ProductSearch',
+        tokenPayload,
         payload: {
             operationName: 'ProductSearch',
             query: PRODUCT_SEARCH_QUERY,
@@ -613,9 +665,10 @@ const fetchSearchProductsPage = ({
     limit,
     proxyConfiguration,
 }) =>
-    graphqlRequest({
-        endpoint: context.endpoint,
-        headers: buildHeaders(context, 'searchProducts', tokenPayload),
+    graphqlRequestWithAutoHeaders({
+        context,
+        operationName: 'searchProducts',
+        tokenPayload,
         payload: {
             operationName: 'searchProducts',
             query: SEARCH_PRODUCTS_QUERY,
@@ -634,14 +687,36 @@ const fetchSearchProductsPage = ({
         proxyConfiguration,
     });
 
+const pickFirstValue = (...values) => {
+    for (const value of values) {
+        if (value !== null && value !== undefined && value !== '') return value;
+    }
+    return undefined;
+};
+
+const getProductContainers = (node) => {
+    const master =
+        node?.masterProduct
+        || node?.productMaster
+        || node?.master
+        || node?.product?.masterProduct
+        || {};
+    const variant =
+        node?.variantProduct
+        || node?.variant
+        || node?.productVariant
+        || node?.product?.variantProduct
+        || {};
+    return { master, variant };
+};
+
 const mapProductRecord = ({ node, category, context, offset, sourceMode, activePath, searchTerm }) => {
-    const master = node?.masterProduct || {};
-    const variant = node?.variantProduct || {};
+    const { master, variant } = getProductContainers(node);
     const productPrice = variant?.productPrice || {};
     const primaryImage = (Array.isArray(variant.images) && variant.images[0]) || master?.image || {};
-    const colorCode = variant?.colorValue || node?.color;
-    const masterId = node?.masterId || variant?.masterId || master?.id;
-    const slugValue = variant?.slug || master?.slug || variant?.name || master?.name;
+    const colorCode = pickFirstValue(variant?.colorValue, variant?.color, node?.color, master?.color);
+    const masterId = pickFirstValue(node?.masterId, variant?.masterId, master?.masterId, master?.id);
+    const slugValue = pickFirstValue(variant?.slug, master?.slug, variant?.name, master?.name, master?.title);
 
     const record = {
         source: 'puma',
@@ -653,18 +728,18 @@ const mapProductRecord = ({ node, category, context, offset, sourceMode, activeP
         search_term: searchTerm,
         page_offset: offset,
 
-        product_id: node?.id,
-        variant_id: variant?.variantId || variant?.id,
+        product_id: pickFirstValue(node?.id, variant?.id, variant?.productId),
+        variant_id: pickFirstValue(variant?.variantId, variant?.id, node?.variantId),
         master_id: masterId,
-        sku: variant?.id,
+        sku: pickFirstValue(variant?.id, variant?.sku, variant?.productId),
         ean: variant?.ean,
         product_url: buildProductUrl(context, masterId, slugValue, colorCode),
 
-        name: variant?.name || master?.name,
-        header: variant?.header || master?.header,
-        sub_header: variant?.subHeader || master?.subHeader,
+        name: pickFirstValue(variant?.name, master?.name, master?.title, variant?.title),
+        header: pickFirstValue(variant?.header, master?.header, variant?.title, master?.title),
+        sub_header: pickFirstValue(variant?.subHeader, master?.subHeader, variant?.subtitle, master?.subtitle),
         brand: master?.brand,
-        color_name: variant?.colorName,
+        color_name: pickFirstValue(variant?.colorName, variant?.color, master?.colorName),
         color_code: colorCode,
         orderable: variant?.orderable,
         orderable_color_count: master?.orderableColorCount,
@@ -743,7 +818,8 @@ try {
     const startUrlInput = input.start_url || input.startUrl;
     const context = parsePumaContext(startUrlInput);
     const resultsWanted = toPositiveInt(input.results_wanted, DEFAULT_RESULTS_WANTED);
-    const pageSize = Math.min(toPositiveInt(input.page_size, DEFAULT_PAGE_SIZE), 48);
+    const pageSize = 24;
+    const maxPages = toPositiveInt(input.max_pages, DEFAULT_MAX_PAGES);
     const proxyConfiguration = input.proxyConfiguration
         ? await Actor.createProxyConfiguration(input.proxyConfiguration)
         : undefined;
@@ -759,25 +835,27 @@ try {
     let activeCategoryPath = context.categoryPath;
     let activeSearchTerm = context.searchTerm;
     let activeSearchLocation = context.searchLocation;
-    let activeSearchSort = context.searchSort || DEFAULT_SEARCH_SORT;
+    const activeSearchSort = context.searchSort || DEFAULT_SEARCH_SORT;
     let searchApiMode = activeSearchLocation ? 'searchProducts' : 'legacySearch';
     let switchedToLegacySearch = searchApiMode === 'legacySearch';
     let switchedToSearch = sourceMode === 'search';
     let triedRootFallback = activeCategoryPath === '/';
     let triedDefaultFallback = activeCategoryPath === DEFAULT_CATEGORY_PATH;
     let triedDerivedSearchLocationFallback = !context.searchTerm;
+    let triedPathSearchFallback = false;
 
     const seenIds = new Set();
     let totalSaved = 0;
     let offset = 0;
     let totalCount = Number.MAX_SAFE_INTEGER;
+    let pagesScraped = 0;
 
     log.info(
-        `Starting Puma extraction (${sourceMode}) from ${context.startUrl} with target ${resultsWanted} products.`,
+        `Starting Puma extraction (${sourceMode}) from ${context.startUrl} with target ${resultsWanted} products, max pages ${maxPages}.`,
     );
 
-    while (totalSaved < resultsWanted && offset < totalCount) {
-        const limit = Math.min(pageSize, resultsWanted - totalSaved);
+    while (totalSaved < resultsWanted && offset < totalCount && pagesScraped < maxPages) {
+        const limit = pageSize;
         let pageResponse;
 
         if (sourceMode === 'search') {
@@ -864,6 +942,9 @@ try {
             throw new Error(`${sourceMode} query failed: ${errorCodes.join(', ')}`);
         }
 
+        // DEBUG: print response
+        log.debug(`API response snippet: ${JSON.stringify(pageResponse).slice(0, 500)}`);
+
         const category = sourceMode === 'category' ? pageResponse?.data?.categoryByUrl : undefined;
         let nodes = [];
 
@@ -918,6 +999,19 @@ try {
                 totalCount = Number.MAX_SAFE_INTEGER;
                 searchApiMode = activeSearchLocation ? 'searchProducts' : 'legacySearch';
                 log.warning('Category query returned no products for a search-style URL. Switching to ProductSearch.');
+                continue;
+            }
+
+            if (sourceMode === 'category' && !triedPathSearchFallback && context.derivedPathSearchTerm) {
+                triedPathSearchFallback = true;
+                sourceMode = 'search';
+                switchedToSearch = true;
+                activeSearchTerm = context.derivedPathSearchTerm;
+                activeSearchLocation = toSearchLocation(activeSearchTerm);
+                searchApiMode = activeSearchLocation ? 'searchProducts' : 'legacySearch';
+                offset = 0;
+                totalCount = Number.MAX_SAFE_INTEGER;
+                log.warning(`Category returned no products. Falling back to search term "${activeSearchTerm}".`);
                 continue;
             }
 
@@ -981,6 +1075,7 @@ try {
         log.info(`Saved ${batch.length} products from ${sourceMode} ${offsetLabel} ${offset}. Total: ${totalSaved}/${resultsWanted}.`);
 
         offset += nodes.length;
+        pagesScraped++;
         if (nodes.length < limit) break;
     }
 
