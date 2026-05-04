@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 
 import { Actor, log } from 'apify';
+import { load } from 'cheerio';
 import { gotScraping } from 'got-scraping';
 
 const DEFAULT_START_URL = 'https://us.puma.com/us/en/men/shoes';
@@ -748,12 +749,41 @@ const mapProductRecord = ({ node, category, context, offset, sourceMode, activeP
         app_only_from: variant?.appOnlyDateTimeFrom,
         app_only_to: variant?.appOnlyDateTimeTo,
 
-        price_regular: productPrice?.price ?? variant?.price,
-        price_sale: productPrice?.salePrice ?? variant?.salePrice,
-        price_promotion: productPrice?.promotionPrice,
-        price_best: productPrice?.bestPrice,
-        price_tax: productPrice?.tax,
-        price_tax_rate: productPrice?.taxRate,
+        price_regular: toNumberOrUndefined(
+            pickFirstValue(
+                productPrice?.price,
+                variant?.price,
+                variant?.pricing?.price,
+                variant?.pricing?.regularPrice,
+                variant?.priceData?.price,
+                variant?.priceData?.regular,
+            ),
+        ),
+        price_sale: toNumberOrUndefined(
+            pickFirstValue(
+                productPrice?.salePrice,
+                variant?.salePrice,
+                variant?.pricing?.salePrice,
+                variant?.priceData?.sale,
+            ),
+        ),
+        price_promotion: toNumberOrUndefined(
+            pickFirstValue(
+                productPrice?.promotionPrice,
+                variant?.promotionPrice,
+                variant?.pricing?.promotionPrice,
+            ),
+        ),
+        price_best: toNumberOrUndefined(
+            pickFirstValue(
+                productPrice?.bestPrice,
+                variant?.bestPrice,
+                variant?.pricing?.bestPrice,
+                variant?.priceData?.best,
+            ),
+        ),
+        price_tax: toNumberOrUndefined(productPrice?.tax),
+        price_tax_rate: toNumberOrUndefined(productPrice?.taxRate),
         is_sale_price_elapsed: productPrice?.isSalePriceElapsed,
 
         rating: master?.averageRating,
@@ -809,6 +839,200 @@ const mapProductRecord = ({ node, category, context, offset, sourceMode, activeP
     return removeEmptyValues(record);
 };
 
+function toNumberOrUndefined(value) {
+    if (value === null || value === undefined || value === '') return undefined;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : undefined;
+    if (typeof value === 'string') {
+        const normalized = value.replace(/[^0-9.-]/g, '');
+        if (!normalized) return undefined;
+        const parsed = Number.parseFloat(normalized);
+        return Number.isFinite(parsed) ? parsed : undefined;
+    }
+    if (typeof value === 'object') {
+        return toNumberOrUndefined(
+            value?.amount
+            ?? value?.value
+            ?? value?.current
+            ?? value?.raw
+            ?? value?.price,
+        );
+    }
+    return undefined;
+}
+
+function isMissingOrZeroPrice(value) {
+    const num = toNumberOrUndefined(value);
+    return num === undefined || num === 0;
+}
+
+function parsePriceFromJsonLd(html) {
+    const $ = load(html);
+    const scripts = $('script[type="application/ld+json"]').toArray();
+
+    for (const script of scripts) {
+        const jsonText = $(script).text()?.trim();
+        if (!jsonText) continue;
+
+        try {
+            const parsed = JSON.parse(jsonText);
+            const nodes = Array.isArray(parsed) ? parsed : [parsed];
+            for (const node of nodes) {
+                const offers = node?.offers;
+                let offerList = [];
+                if (Array.isArray(offers)) {
+                    offerList = offers;
+                } else if (offers) {
+                    offerList = [offers];
+                }
+                for (const offer of offerList) {
+                    const regular = toNumberOrUndefined(
+                        offer?.price
+                        ?? offer?.priceSpecification?.price
+                        ?? offer?.priceSpecification?.value,
+                    );
+                    const low = toNumberOrUndefined(offer?.lowPrice);
+                    const high = toNumberOrUndefined(offer?.highPrice);
+                    const sale = toNumberOrUndefined(
+                        offer?.salePrice
+                        ?? offer?.priceSpecification?.salePrice
+                        ?? offer?.priceSpecification?.minPrice,
+                    );
+                    const currency = offer?.priceCurrency || offer?.priceSpecification?.priceCurrency;
+                    const tax = toNumberOrUndefined(
+                        offer?.priceSpecification?.valueAddedTaxIncluded
+                            ?? offer?.priceSpecification?.tax,
+                    );
+                    const taxRate = toNumberOrUndefined(offer?.priceSpecification?.taxRate);
+
+                    if (regular !== undefined || low !== undefined || high !== undefined || sale !== undefined) {
+                        return {
+                            price_regular: regular ?? low ?? high,
+                            price_sale: sale,
+                            price_best: sale ?? regular ?? low ?? high,
+                            price_currency: currency,
+                            price_tax: tax,
+                            price_tax_rate: taxRate,
+                        };
+                    }
+                }
+            }
+        } catch {
+            // Ignore invalid JSON-LD blocks.
+        }
+    }
+
+    return undefined;
+}
+
+function parsePriceFromMeta(html) {
+    const $ = load(html);
+    const metaPrice = toNumberOrUndefined(
+        $('meta[property="product:price:amount"]').attr('content')
+        || $('meta[itemprop="price"]').attr('content')
+        || $('[itemprop="price"]').attr('content')
+        || $('[itemprop="price"]').text(),
+    );
+    const currency =
+        $('meta[property="product:price:currency"]').attr('content')
+        || $('meta[itemprop="priceCurrency"]').attr('content')
+        || $('[itemprop="priceCurrency"]').attr('content');
+
+    if (metaPrice === undefined) return undefined;
+    return {
+        price_regular: metaPrice,
+        price_best: metaPrice,
+        price_currency: currency,
+    };
+}
+
+function parseProductStatsFromJsonLd(html) {
+    const $ = load(html);
+    const scripts = $('script[type="application/ld+json"]').toArray();
+
+    for (const script of scripts) {
+        const jsonText = $(script).text()?.trim();
+        if (!jsonText) continue;
+        try {
+            const parsed = JSON.parse(jsonText);
+            const nodes = Array.isArray(parsed) ? parsed : [parsed];
+            for (const node of nodes) {
+                const ratingValue = toNumberOrUndefined(
+                    node?.aggregateRating?.ratingValue
+                    ?? node?.aggregateRating?.value
+                    ?? node?.ratingValue,
+                );
+                const reviewCount = toNumberOrUndefined(
+                    node?.aggregateRating?.reviewCount
+                    ?? node?.aggregateRating?.ratingCount
+                    ?? node?.reviewCount,
+                );
+                if (ratingValue !== undefined || reviewCount !== undefined) {
+                    return {
+                        rating: ratingValue,
+                        review_count: reviewCount,
+                    };
+                }
+            }
+        } catch {
+            // Ignore invalid JSON-LD blocks.
+        }
+    }
+
+    return undefined;
+}
+
+function parseFromEmbeddedProductJson(html) {
+    const extractNumber = (pattern) => {
+        const match = html.match(pattern);
+        if (!match) return undefined;
+        return toNumberOrUndefined(match[1]);
+    };
+
+    const tax = extractNumber(/"tax"\s*:\s*(-?\d+(?:\.\d+)?)/);
+    const taxRate = extractNumber(/"taxRate"\s*:\s*(-?\d+(?:\.\d+)?)/);
+    const rating = extractNumber(/"averageRating"\s*:\s*(-?\d+(?:\.\d+)?)/);
+    const reviewCount = extractNumber(/"amountOfReviews"\s*:\s*(-?\d+(?:\.\d+)?)/);
+
+    const saleElapsedMatch = html.match(/"isSalePriceElapsed"\s*:\s*(true|false|null)/);
+    let isSalePriceElapsed;
+    if (saleElapsedMatch?.[1] === 'true') isSalePriceElapsed = true;
+    if (saleElapsedMatch?.[1] === 'false') isSalePriceElapsed = false;
+
+    return removeEmptyValues({
+        price_tax: tax,
+        price_tax_rate: taxRate,
+        rating,
+        review_count: reviewCount,
+        is_sale_price_elapsed: isSalePriceElapsed,
+    });
+}
+
+const fetchFallbackPriceFromProductPage = async ({ productUrl, proxyConfiguration }) => {
+    if (!productUrl) return undefined;
+
+    const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
+    const response = await gotScraping.get(productUrl, {
+        headers: {
+            'user-agent': USER_AGENT,
+            accept: 'text/html,application/xhtml+xml',
+        },
+        proxyUrl,
+        throwHttpErrors: false,
+        timeout: { request: 60_000 },
+        retry: { limit: 1 },
+    });
+
+    if ((response.statusCode ?? 0) >= 400 || !response.body) return undefined;
+    const priceFields = parsePriceFromJsonLd(response.body) || parsePriceFromMeta(response.body);
+    const statsFields = parseProductStatsFromJsonLd(response.body);
+    const embeddedFields = parseFromEmbeddedProductJson(response.body);
+    return removeEmptyValues({
+        ...priceFields,
+        ...statsFields,
+        ...embeddedFields,
+    });
+};
+
 await Actor.init();
 
 try {
@@ -845,6 +1069,7 @@ try {
     let triedPathSearchFallback = false;
 
     const seenIds = new Set();
+    const priceFallbackCache = new Map();
     let totalSaved = 0;
     let offset = 0;
     let totalCount = Number.MAX_SAFE_INTEGER;
@@ -1050,7 +1275,7 @@ try {
         const batch = [];
         for (const node of nodes) {
             if (totalSaved + batch.length >= resultsWanted) break;
-            const mapped = mapProductRecord({
+            let mapped = mapProductRecord({
                 node,
                 category,
                 context,
@@ -1059,6 +1284,47 @@ try {
                 activePath: sourceMode === 'search' ? '/search' : activeCategoryPath,
                 searchTerm: sourceMode === 'search' ? activeSearchTerm : undefined,
             });
+            const needsFallbackPrice = mapped
+                && isMissingOrZeroPrice(mapped.price_regular)
+                && isMissingOrZeroPrice(mapped.price_sale)
+                && isMissingOrZeroPrice(mapped.price_best);
+            const needsFallbackStats = mapped
+                && (
+                    isMissingOrZeroPrice(mapped.rating)
+                    || isMissingOrZeroPrice(mapped.review_count)
+                    || isMissingOrZeroPrice(mapped.price_tax)
+                    || isMissingOrZeroPrice(mapped.price_tax_rate)
+                );
+
+            if ((needsFallbackPrice || needsFallbackStats) && mapped.product_url) {
+                let fallbackPrice = priceFallbackCache.get(mapped.product_url);
+                if (!fallbackPrice) {
+                    fallbackPrice = await fetchFallbackPriceFromProductPage({
+                        productUrl: mapped.product_url,
+                        proxyConfiguration,
+                    });
+                    if (fallbackPrice) priceFallbackCache.set(mapped.product_url, fallbackPrice);
+                }
+
+                if (fallbackPrice) {
+                    mapped = removeEmptyValues({
+                        ...mapped,
+                        price_regular: isMissingOrZeroPrice(mapped.price_regular) ? fallbackPrice.price_regular : mapped.price_regular,
+                        price_sale: isMissingOrZeroPrice(mapped.price_sale) ? fallbackPrice.price_sale : mapped.price_sale,
+                        price_promotion: isMissingOrZeroPrice(mapped.price_promotion) ? fallbackPrice.price_promotion : mapped.price_promotion,
+                        price_best: isMissingOrZeroPrice(mapped.price_best) ? fallbackPrice.price_best : mapped.price_best,
+                        price_tax: isMissingOrZeroPrice(mapped.price_tax) ? fallbackPrice.price_tax : mapped.price_tax,
+                        price_tax_rate: isMissingOrZeroPrice(mapped.price_tax_rate) ? fallbackPrice.price_tax_rate : mapped.price_tax_rate,
+                        price_currency: mapped.price_currency || fallbackPrice.price_currency,
+                        is_sale_price_elapsed:
+                            mapped.is_sale_price_elapsed === false || mapped.is_sale_price_elapsed === true
+                                ? mapped.is_sale_price_elapsed
+                                : fallbackPrice.is_sale_price_elapsed,
+                        rating: isMissingOrZeroPrice(mapped.rating) ? fallbackPrice.rating : mapped.rating,
+                        review_count: isMissingOrZeroPrice(mapped.review_count) ? fallbackPrice.review_count : mapped.review_count,
+                    });
+                }
+            }
 
             const dedupeKey = mapped?.variant_id || mapped?.product_id;
             if (!mapped || !dedupeKey || seenIds.has(dedupeKey)) continue;
