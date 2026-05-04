@@ -46,3 +46,32 @@ Total score: **100**
 
 Use `GuestLogon` + `CategoryPLP` on `https://us.puma.com/api/graphql` as the production extraction path.  
 No browser rendering or HTML selector parsing is required for the listing workflow.
+
+## Update: Rich Field Recovery Endpoint (Phase 1 Follow-up)
+
+- Endpoint: `https://us.puma.com/api/graphql`
+- Method: `POST`
+- Operation: `PDP` (product detail query)
+- Variables: `{"id":"<master_id>"}`
+- Auth: same guest token/header flow as listing operations
+
+### Why this endpoint was added
+
+For some listing/search operations (`CategoryPLP`, `searchProducts`, `ProductSearch`), Puma can return placeholder zeros for some price/review fields on specific products.  
+The `PDP` operation returns richer per-variant commerce data for the same master product:
+
+- `variations[].price`
+- `variations[].salePrice`
+- `variations[].productPrice.{price,salePrice,promotionPrice,bestPrice,tax,taxRate,isSalePriceElapsed}`
+- `product.amountOfReviews`
+- `product.averageRating`
+
+### Implementation choice
+
+The actor remains API-only and fast:
+
+1. Primary extraction from listing/search GraphQL (paginated).
+2. Auto-heal enrichment from `PDP` only for master IDs whose mapped values are missing/zero.
+3. Merge by stable keys (`variantId`, `sku`, `product+color`, `product`).
+
+This avoids HTML parsing while improving non-zero price/rating coverage.

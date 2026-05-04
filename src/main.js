@@ -1,7 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 
 import { Actor, log } from 'apify';
-import { load } from 'cheerio';
 import { gotScraping } from 'got-scraping';
 
 const DEFAULT_START_URL = 'https://us.puma.com/us/en/men/shoes';
@@ -385,6 +384,32 @@ fragment fhMandatoryMasterFields on ProductV2 {
 }
 `;
 
+const PDP_RECOVERY_QUERY = `
+query PDP($id: ID!) {
+  product(id: $id) {
+    id
+    amountOfReviews
+    averageRating
+    variations {
+      id
+      variantId
+      colorValue
+      price
+      salePrice
+      productPrice {
+        price
+        salePrice
+        promotionPrice
+        bestPrice
+        tax
+        taxRate
+        isSalePriceElapsed
+      }
+    }
+  }
+}
+`;
+
 const toPositiveInt = (value, fallback) => {
     const parsed = Number.parseInt(String(value), 10);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
@@ -688,6 +713,19 @@ const fetchSearchProductsPage = ({
         proxyConfiguration,
     });
 
+const fetchPdpRecovery = ({ context, tokenPayload, masterId, proxyConfiguration }) =>
+    graphqlRequestWithAutoHeaders({
+        context,
+        operationName: 'PDP',
+        tokenPayload,
+        payload: {
+            operationName: 'PDP',
+            query: PDP_RECOVERY_QUERY,
+            variables: { id: String(masterId) },
+        },
+        proxyConfiguration,
+    });
+
 const pickFirstValue = (...values) => {
     for (const value of values) {
         if (value !== null && value !== undefined && value !== '') return value;
@@ -865,173 +903,57 @@ function isMissingOrZeroPrice(value) {
     return num === undefined || num === 0;
 }
 
-function parsePriceFromJsonLd(html) {
-    const $ = load(html);
-    const scripts = $('script[type="application/ld+json"]').toArray();
+const getRecoveryKeysFromRecord = (record) => [
+    record?.variant_id ? `variant:${record.variant_id}` : undefined,
+    record?.sku ? `sku:${record.sku}` : undefined,
+    record?.product_id && record?.color_code ? `productColor:${record.product_id}:${record.color_code}` : undefined,
+    record?.product_id ? `product:${record.product_id}` : undefined,
+].filter(Boolean);
 
-    for (const script of scripts) {
-        const jsonText = $(script).text()?.trim();
-        if (!jsonText) continue;
+const getRecoveryKeysFromNode = (node) => {
+    const { master, variant } = getProductContainers(node);
+    const productId = pickFirstValue(node?.id, master?.id, variant?.masterId, node?.masterId);
+    const variantId = pickFirstValue(variant?.variantId, variant?.id, node?.variantId);
+    const sku = variant?.id;
+    const colorCode = pickFirstValue(variant?.colorValue, node?.color, variant?.color);
 
-        try {
-            const parsed = JSON.parse(jsonText);
-            const nodes = Array.isArray(parsed) ? parsed : [parsed];
-            for (const node of nodes) {
-                const offers = node?.offers;
-                let offerList = [];
-                if (Array.isArray(offers)) {
-                    offerList = offers;
-                } else if (offers) {
-                    offerList = [offers];
-                }
-                for (const offer of offerList) {
-                    const regular = toNumberOrUndefined(
-                        offer?.price
-                        ?? offer?.priceSpecification?.price
-                        ?? offer?.priceSpecification?.value,
-                    );
-                    const low = toNumberOrUndefined(offer?.lowPrice);
-                    const high = toNumberOrUndefined(offer?.highPrice);
-                    const sale = toNumberOrUndefined(
-                        offer?.salePrice
-                        ?? offer?.priceSpecification?.salePrice
-                        ?? offer?.priceSpecification?.minPrice,
-                    );
-                    const currency = offer?.priceCurrency || offer?.priceSpecification?.priceCurrency;
-                    const tax = toNumberOrUndefined(
-                        offer?.priceSpecification?.valueAddedTaxIncluded
-                            ?? offer?.priceSpecification?.tax,
-                    );
-                    const taxRate = toNumberOrUndefined(offer?.priceSpecification?.taxRate);
+    return [
+        variantId ? `variant:${variantId}` : undefined,
+        sku ? `sku:${sku}` : undefined,
+        productId && colorCode ? `productColor:${productId}:${colorCode}` : undefined,
+        productId ? `product:${productId}` : undefined,
+    ].filter(Boolean);
+};
 
-                    if (regular !== undefined || low !== undefined || high !== undefined || sale !== undefined) {
-                        return {
-                            price_regular: regular ?? low ?? high,
-                            price_sale: sale,
-                            price_best: sale ?? regular ?? low ?? high,
-                            price_currency: currency,
-                            price_tax: tax,
-                            price_tax_rate: taxRate,
-                        };
-                    }
-                }
-            }
-        } catch {
-            // Ignore invalid JSON-LD blocks.
-        }
-    }
-
-    return undefined;
-}
-
-function parsePriceFromMeta(html) {
-    const $ = load(html);
-    const metaPrice = toNumberOrUndefined(
-        $('meta[property="product:price:amount"]').attr('content')
-        || $('meta[itemprop="price"]').attr('content')
-        || $('[itemprop="price"]').attr('content')
-        || $('[itemprop="price"]').text(),
-    );
-    const currency =
-        $('meta[property="product:price:currency"]').attr('content')
-        || $('meta[itemprop="priceCurrency"]').attr('content')
-        || $('[itemprop="priceCurrency"]').attr('content');
-
-    if (metaPrice === undefined) return undefined;
-    return {
-        price_regular: metaPrice,
-        price_best: metaPrice,
-        price_currency: currency,
-    };
-}
-
-function parseProductStatsFromJsonLd(html) {
-    const $ = load(html);
-    const scripts = $('script[type="application/ld+json"]').toArray();
-
-    for (const script of scripts) {
-        const jsonText = $(script).text()?.trim();
-        if (!jsonText) continue;
-        try {
-            const parsed = JSON.parse(jsonText);
-            const nodes = Array.isArray(parsed) ? parsed : [parsed];
-            for (const node of nodes) {
-                const ratingValue = toNumberOrUndefined(
-                    node?.aggregateRating?.ratingValue
-                    ?? node?.aggregateRating?.value
-                    ?? node?.ratingValue,
-                );
-                const reviewCount = toNumberOrUndefined(
-                    node?.aggregateRating?.reviewCount
-                    ?? node?.aggregateRating?.ratingCount
-                    ?? node?.reviewCount,
-                );
-                if (ratingValue !== undefined || reviewCount !== undefined) {
-                    return {
-                        rating: ratingValue,
-                        review_count: reviewCount,
-                    };
-                }
-            }
-        } catch {
-            // Ignore invalid JSON-LD blocks.
-        }
-    }
-
-    return undefined;
-}
-
-function parseFromEmbeddedProductJson(html) {
-    const extractNumber = (pattern) => {
-        const match = html.match(pattern);
-        if (!match) return undefined;
-        return toNumberOrUndefined(match[1]);
-    };
-
-    const tax = extractNumber(/"tax"\s*:\s*(-?\d+(?:\.\d+)?)/);
-    const taxRate = extractNumber(/"taxRate"\s*:\s*(-?\d+(?:\.\d+)?)/);
-    const rating = extractNumber(/"averageRating"\s*:\s*(-?\d+(?:\.\d+)?)/);
-    const reviewCount = extractNumber(/"amountOfReviews"\s*:\s*(-?\d+(?:\.\d+)?)/);
-
-    const saleElapsedMatch = html.match(/"isSalePriceElapsed"\s*:\s*(true|false|null)/);
-    let isSalePriceElapsed;
-    if (saleElapsedMatch?.[1] === 'true') isSalePriceElapsed = true;
-    if (saleElapsedMatch?.[1] === 'false') isSalePriceElapsed = false;
+const extractRecoveryFieldsFromNode = (node) => {
+    const { master, variant } = getProductContainers(node);
+    const productPrice = variant?.productPrice || {};
 
     return removeEmptyValues({
-        price_tax: tax,
-        price_tax_rate: taxRate,
-        rating,
-        review_count: reviewCount,
-        is_sale_price_elapsed: isSalePriceElapsed,
-    });
-}
-
-const fetchFallbackPriceFromProductPage = async ({ productUrl, proxyConfiguration }) => {
-    if (!productUrl) return undefined;
-
-    const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
-    const response = await gotScraping.get(productUrl, {
-        headers: {
-            'user-agent': USER_AGENT,
-            accept: 'text/html,application/xhtml+xml',
-        },
-        proxyUrl,
-        throwHttpErrors: false,
-        timeout: { request: 60_000 },
-        retry: { limit: 1 },
-    });
-
-    if ((response.statusCode ?? 0) >= 400 || !response.body) return undefined;
-    const priceFields = parsePriceFromJsonLd(response.body) || parsePriceFromMeta(response.body);
-    const statsFields = parseProductStatsFromJsonLd(response.body);
-    const embeddedFields = parseFromEmbeddedProductJson(response.body);
-    return removeEmptyValues({
-        ...priceFields,
-        ...statsFields,
-        ...embeddedFields,
+        price_regular: toNumberOrUndefined(pickFirstValue(productPrice?.price, variant?.price)),
+        price_sale: toNumberOrUndefined(pickFirstValue(productPrice?.salePrice, variant?.salePrice)),
+        price_promotion: toNumberOrUndefined(productPrice?.promotionPrice),
+        price_best: toNumberOrUndefined(productPrice?.bestPrice),
+        price_tax: toNumberOrUndefined(productPrice?.tax),
+        price_tax_rate: toNumberOrUndefined(productPrice?.taxRate),
+        is_sale_price_elapsed: productPrice?.isSalePriceElapsed,
+        rating: toNumberOrUndefined(master?.averageRating),
+        review_count: toNumberOrUndefined(master?.amountOfReviews),
     });
 };
+
+const extractRecoveryFieldsFromPdpVariant = (variant, product) =>
+    removeEmptyValues({
+        price_regular: toNumberOrUndefined(pickFirstValue(variant?.productPrice?.price, variant?.price)),
+        price_sale: toNumberOrUndefined(pickFirstValue(variant?.productPrice?.salePrice, variant?.salePrice)),
+        price_promotion: toNumberOrUndefined(variant?.productPrice?.promotionPrice),
+        price_best: toNumberOrUndefined(variant?.productPrice?.bestPrice),
+        price_tax: toNumberOrUndefined(variant?.productPrice?.tax),
+        price_tax_rate: toNumberOrUndefined(variant?.productPrice?.taxRate),
+        is_sale_price_elapsed: variant?.productPrice?.isSalePriceElapsed,
+        rating: toNumberOrUndefined(product?.averageRating),
+        review_count: toNumberOrUndefined(product?.amountOfReviews),
+    });
 
 await Actor.init();
 
@@ -1069,7 +991,6 @@ try {
     let triedPathSearchFallback = false;
 
     const seenIds = new Set();
-    const priceFallbackCache = new Map();
     let totalSaved = 0;
     let offset = 0;
     let totalCount = Number.MAX_SAFE_INTEGER;
@@ -1272,6 +1193,117 @@ try {
             break;
         }
 
+        const apiRecoveryByKey = new Map();
+        if (sourceMode === 'search' && searchApiMode === 'searchProducts') {
+            const needsPdpMasterIds = new Set();
+            for (const node of nodes) {
+                const preMapped = mapProductRecord({
+                    node,
+                    category,
+                    context,
+                    offset,
+                    sourceMode,
+                    activePath: '/search',
+                    searchTerm: activeSearchTerm,
+                });
+                if (!preMapped) continue;
+                const needsRecoveryPrice = isMissingOrZeroPrice(preMapped.price_regular)
+                    && isMissingOrZeroPrice(preMapped.price_sale)
+                    && isMissingOrZeroPrice(preMapped.price_best);
+                const needsRecoveryStats = isMissingOrZeroPrice(preMapped.rating)
+                    || isMissingOrZeroPrice(preMapped.review_count);
+                if ((needsRecoveryPrice || needsRecoveryStats) && preMapped.master_id) {
+                    needsPdpMasterIds.add(preMapped.master_id);
+                }
+            }
+
+            if (needsPdpMasterIds.size) {
+                const masterIds = [...needsPdpMasterIds];
+                const chunkSize = 4;
+                const tokenSnapshot = tokenPayload;
+                for (let i = 0; i < masterIds.length; i += chunkSize) {
+                    const chunk = masterIds.slice(i, i + chunkSize);
+                    const results = await Promise.all(chunk.map(async (masterId) => {
+                        try {
+                            const pdpResponse = await fetchPdpRecovery({
+                                context,
+                                tokenPayload: tokenSnapshot,
+                                masterId,
+                                proxyConfiguration,
+                            });
+                            if (extractErrorCodes(pdpResponse?.errors).length) return null;
+                            return pdpResponse?.data?.product;
+                        } catch {
+                            return null;
+                        }
+                    }));
+
+                    for (const product of results) {
+                        if (!product) continue;
+                        const productLevel = removeEmptyValues({
+                            rating: toNumberOrUndefined(product?.averageRating),
+                            review_count: toNumberOrUndefined(product?.amountOfReviews),
+                        });
+                        const variants = Array.isArray(product?.variations) ? product.variations : [];
+                        for (const variant of variants) {
+                            const fields = removeEmptyValues({
+                                ...extractRecoveryFieldsFromPdpVariant(variant, product),
+                                ...productLevel,
+                            });
+                            if (!fields) continue;
+                            const recoveryNode = {
+                                id: product?.id,
+                                color: variant?.colorValue,
+                                masterId: product?.id,
+                                masterProduct: {
+                                    id: product?.id,
+                                    averageRating: product?.averageRating,
+                                    amountOfReviews: product?.amountOfReviews,
+                                },
+                                variantProduct: {
+                                    id: variant?.id,
+                                    variantId: variant?.variantId,
+                                    colorValue: variant?.colorValue,
+                                    price: variant?.price,
+                                    salePrice: variant?.salePrice,
+                                    productPrice: variant?.productPrice,
+                                },
+                            };
+                            const keys = getRecoveryKeysFromNode(recoveryNode);
+                            for (const key of keys) apiRecoveryByKey.set(key, fields);
+                        }
+                    }
+                }
+            }
+
+            if (!apiRecoveryByKey.size && activeSearchTerm) {
+                try {
+                    const legacyRecoveryResponse = await fetchSearchPage({
+                        context,
+                        tokenPayload,
+                        searchTerm: activeSearchTerm,
+                        offset,
+                        limit,
+                        proxyConfiguration,
+                    });
+                    const legacyErrors = extractErrorCodes(legacyRecoveryResponse?.errors);
+                    if (!legacyErrors.length) {
+                        const legacyNodes = legacyRecoveryResponse?.data?.search?.nodes;
+                        if (Array.isArray(legacyNodes) && legacyNodes.length) {
+                            for (const legacyNode of legacyNodes) {
+                                const fields = extractRecoveryFieldsFromNode(legacyNode);
+                                if (!fields) continue;
+                                const keys = getRecoveryKeysFromNode(legacyNode);
+                                for (const key of keys) apiRecoveryByKey.set(key, fields);
+                            }
+                        }
+                    }
+                } catch (error) {
+                    log.warning(`ProductSearch recovery skipped for page offset ${offset}: ${error.message}`);
+                }
+            }
+        }
+
         const batch = [];
         for (const node of nodes) {
             if (totalSaved + batch.length >= resultsWanted) break;
@@ -1284,11 +1316,11 @@ try {
                 activePath: sourceMode === 'search' ? '/search' : activeCategoryPath,
                 searchTerm: sourceMode === 'search' ? activeSearchTerm : undefined,
             });
-            const needsFallbackPrice = mapped
+            const needsRecoveryPrice = mapped
                 && isMissingOrZeroPrice(mapped.price_regular)
                 && isMissingOrZeroPrice(mapped.price_sale)
                 && isMissingOrZeroPrice(mapped.price_best);
-            const needsFallbackStats = mapped
+            const needsRecoveryStats = mapped
                 && (
                     isMissingOrZeroPrice(mapped.rating)
                     || isMissingOrZeroPrice(mapped.review_count)
@@ -1296,32 +1328,29 @@ try {
                     || isMissingOrZeroPrice(mapped.price_tax_rate)
                 );
 
-            if ((needsFallbackPrice || needsFallbackStats) && mapped.product_url) {
-                let fallbackPrice = priceFallbackCache.get(mapped.product_url);
-                if (!fallbackPrice) {
-                    fallbackPrice = await fetchFallbackPriceFromProductPage({
-                        productUrl: mapped.product_url,
-                        proxyConfiguration,
-                    });
-                    if (fallbackPrice) priceFallbackCache.set(mapped.product_url, fallbackPrice);
+            if ((needsRecoveryPrice || needsRecoveryStats) && apiRecoveryByKey.size) {
+                const recoveryKeys = getRecoveryKeysFromRecord(mapped);
+                let recovered;
+                for (const key of recoveryKeys) {
+                    recovered = apiRecoveryByKey.get(key);
+                    if (recovered) break;
                 }
 
-                if (fallbackPrice) {
+                if (recovered) {
                     mapped = removeEmptyValues({
                         ...mapped,
-                        price_regular: isMissingOrZeroPrice(mapped.price_regular) ? fallbackPrice.price_regular : mapped.price_regular,
-                        price_sale: isMissingOrZeroPrice(mapped.price_sale) ? fallbackPrice.price_sale : mapped.price_sale,
-                        price_promotion: isMissingOrZeroPrice(mapped.price_promotion) ? fallbackPrice.price_promotion : mapped.price_promotion,
-                        price_best: isMissingOrZeroPrice(mapped.price_best) ? fallbackPrice.price_best : mapped.price_best,
-                        price_tax: isMissingOrZeroPrice(mapped.price_tax) ? fallbackPrice.price_tax : mapped.price_tax,
-                        price_tax_rate: isMissingOrZeroPrice(mapped.price_tax_rate) ? fallbackPrice.price_tax_rate : mapped.price_tax_rate,
-                        price_currency: mapped.price_currency || fallbackPrice.price_currency,
+                        price_regular: isMissingOrZeroPrice(mapped.price_regular) ? recovered.price_regular : mapped.price_regular,
+                        price_sale: isMissingOrZeroPrice(mapped.price_sale) ? recovered.price_sale : mapped.price_sale,
+                        price_promotion: isMissingOrZeroPrice(mapped.price_promotion) ? recovered.price_promotion : mapped.price_promotion,
+                        price_best: isMissingOrZeroPrice(mapped.price_best) ? recovered.price_best : mapped.price_best,
+                        price_tax: isMissingOrZeroPrice(mapped.price_tax) ? recovered.price_tax : mapped.price_tax,
+                        price_tax_rate: isMissingOrZeroPrice(mapped.price_tax_rate) ? recovered.price_tax_rate : mapped.price_tax_rate,
                         is_sale_price_elapsed:
                             mapped.is_sale_price_elapsed === false || mapped.is_sale_price_elapsed === true
                                 ? mapped.is_sale_price_elapsed
-                                : fallbackPrice.is_sale_price_elapsed,
-                        rating: isMissingOrZeroPrice(mapped.rating) ? fallbackPrice.rating : mapped.rating,
-                        review_count: isMissingOrZeroPrice(mapped.review_count) ? fallbackPrice.review_count : mapped.review_count,
+                                : recovered.is_sale_price_elapsed,
+                        rating: isMissingOrZeroPrice(mapped.rating) ? recovered.rating : mapped.rating,
+                        review_count: isMissingOrZeroPrice(mapped.review_count) ? recovered.review_count : mapped.review_count,
                     });
                 }
             }
