@@ -1,50 +1,68 @@
 ## What does Puma Product Scraper do?
 
-Puma Product Scraper is a Puma product data extractor for collecting product listings from public Puma category, search, tag, and country-level listing URLs. Enter one Puma listing URL, choose how many products and pagination pages to process, and receive structured product records with identifiers, names, brands, colors, prices, ratings, reviews, availability signals, images, sizes, promotions, and product links.
-
-The Actor is useful for ecommerce market research, competitor price tracking, catalog monitoring, merchandising analysis, and repeatable product snapshots. Results are saved to an Apify dataset and can be reviewed, exported, scheduled, or connected to other workflows.
+Puma Product Scraper collects [Puma](https://us.puma.com/us/en) product data from a public category, search, or country listing URL. Give it one Puma listing URL and it returns one record per listing variant with identifiers, names, colors, prices, ratings, review counts, badges, promotions, images, size availability when Puma provides it, and a direct product link. Use it for price tracking, catalog monitoring, assortment checks, and repeatable product snapshots.
 
 ## Why use Puma Product Scraper?
 
-- **Product catalog research** - Build a structured view of Puma products from a category or search listing.
-- **Price monitoring** - Compare regular, sale, promotion, and best-price values across repeated runs.
-- **Merchandising analysis** - Review colors, images, badges, promotions, sizes, and orderability signals.
-- **Review and product intelligence** - Track average ratings and review counts when Puma publishes them.
-- **Country-aware collection** - Use Puma URLs from supported country and language storefronts; the URL determines the listing context.
-- **Automation-ready datasets** - Download JSON, CSV, Excel, XML, and other formats supported by Apify, or connect the dataset to integrations and scheduled workflows.
+A Puma listing page mixes product cards, color swatches, sizes, and promo labels. This Actor turns one listing URL into a flat dataset you can filter, diff, and export, without writing a scraper or walking pagination by hand.
 
-## What data can you extract from Puma?
+- Variant-level rows keep identifiers, prices, ratings, review counts, badges, promotions, images, and color options in separate fields instead of one description block.
+- The URL you already use is the input. Category, search, and country pages need no separate keyword, filter, or page-size configuration.
+- The URL sets the storefront context, so US and EU runs return local product names and prices. Both storefronts are verified.
+- `results_wanted` caps records and `max_pages` caps pages, so a small test run and a scheduled run use the same input shape.
+- `product_id`, `variant_id`, `master_id`, and `sku` stay stable between runs, which makes price and assortment comparisons straightforward.
 
-Each dataset item represents a product variant or listing record returned from the requested Puma listing context. The Actor removes null, blank, and empty nested values, so optional fields may not appear in every item.
+## How do you run it?
+
+1. Open Puma Product Scraper on Apify.
+2. Paste a public Puma category, search, or country listing URL into `start_url`.
+3. Set `results_wanted` and `max_pages` for the size of the collection.
+4. Start the run and check the dataset preview.
+5. Export the dataset or connect it to your own workflow.
+
+The smallest useful input:
+
+```json
+{
+  "start_url": "https://us.puma.com/us/en/men/shoes",
+  "results_wanted": 20
+}
+```
+
+With those values the run saves up to 20 records from the first listing page. `max_pages` defaults to `1`, so a larger `results_wanted` needs a higher page limit to be reached.
+
+## What data does it return?
+
+Each dataset item is one product variant returned by the listing. Puma exposes variants separately, so the same product in another color can appear as its own record. Null, blank, and nested empty values are removed, which means optional fields can be absent from individual items. Numeric zero is kept because Puma uses it as a real value, for example on a product with no reviews yet.
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `source` | String | Source label, normally `puma`. |
-| `source_mode` | String | Collection mode, such as `category` or `search`. |
+| `source_mode` | String | Collection mode, `category` or `search`. |
 | `category_url` | String | Puma URL supplied in `start_url`. |
-| `category_path` | String | Active listing path used for the record. |
+| `category_path` | String | Listing path used for the record. |
 | `category_id` | String | Puma category identifier when available. |
 | `category_name` | String | Puma category name when available. |
 | `search_term` | String | Search term detected from a search URL, when applicable. |
 | `page_offset` | Number | Listing offset from which the record was collected. |
 | `product_id` | String | Product or variant identifier from the listing. |
 | `variant_id` | String | Puma variant identifier. |
-| `master_id` | String | Parent or master product identifier. |
-| `sku` | String | Variant SKU or product identifier used by the listing. |
+| `master_id` | String | Parent product identifier shared by variants. |
+| `sku` | String | Variant SKU returned in the listing. |
 | `ean` | String | EAN identifier when available. |
 | `product_url` | String | Direct Puma product page URL. |
 | `name` | String | Product name. |
 | `header` | String | Product header text when available. |
 | `sub_header` | String | Product sub-header text when available. |
-| `brand` | String | Brand label returned for the product. |
-| `color_name` | String | Human-readable variant color name. |
+| `brand` | String | Label Puma returns in the brand field, often a product family such as `Speedcat` rather than the PUMA name. |
+| `color_name` | String | Variant color name. |
 | `color_code` | String | Puma color value or code. |
-| `orderable` | Boolean | Whether the returned variant is marked orderable. |
+| `orderable` | Boolean | Whether the variant is marked orderable. |
 | `orderable_color_count` | Number | Number of orderable colors when available. |
 | `app_exclusive` | Boolean | App-exclusive indicator when supplied by Puma. |
 | `app_only_from` | String | App-only start timestamp when available. |
 | `app_only_to` | String | App-only end timestamp when available. |
-| `price_regular` | Number | Regular product price. |
+| `price_regular` | Number | Regular price in the storefront currency. |
 | `price_sale` | Number | Sale price when available. |
 | `price_promotion` | Number | Promotion price when available. |
 | `price_best` | Number | Best price value when available. |
@@ -55,44 +73,33 @@ Each dataset item represents a product variant or listing record returned from t
 | `review_count` | Number | Number of product reviews. |
 | `score_rating` | Number | Additional score rating when available. |
 | `score_amount` | Number | Additional score amount when available. |
-| `badge_labels` | Array | Product badge labels. |
+| `badge_labels` | Array | Product badge labels such as `Best Seller`. |
 | `variant_promotion_messages` | Array | Promotion messages attached to the variant. |
 | `master_promotion_messages` | Array | Promotion messages attached to the parent product. |
 | `image_url` | String | Primary product image URL. |
 | `image_vertical_url` | String | Vertical version of the primary image when available. |
 | `image_alt` | String | Alternative text for the primary image. |
 | `all_image_urls` | Array | Available image URLs for the variant. |
-| `sizes` | Array | Size groups with labels, availability, product IDs, and maximum orderable quantities. |
-| `color_options` | Array | Other color options with names, values, and image URLs. |
+| `sizes` | Array | Size groups with labels, size IDs, orderability, and maximum orderable quantities when Puma returns them. |
+| `color_options` | Array | Other colors with names, values, and image URLs. |
 | `scraped_at` | String | ISO timestamp for when the record was collected. |
 
-## How to scrape Puma product data
-
-1. Open Puma Product Scraper on Apify.
-2. Enter a public Puma category, search, tag, or country-level listing URL in `start_url`.
-3. Set `results_wanted` and `max_pages` for the size of the collection.
-4. Optionally configure `proxyConfiguration` if the source connection is rate-limited.
-5. Start the run and review the dataset preview.
-6. Export the dataset or connect it to your ecommerce research and monitoring workflow.
-
-The Actor accepts one starting URL per run. It follows listing pagination up to the configured page limit and stops when the requested result count is reached, no more products are returned, or the page limit is reached.
-
-## Input Parameters
+## What inputs does it accept?
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
-| `start_url` | String | No | `https://us.puma.com/us/en/men/shoes` | Puma category, search, tag, or country-level listing URL. The URL also determines the country and language context when those are included in the URL. |
-| `results_wanted` | Integer | No | `20` | Maximum number of product records to save. Must be at least `1`. |
-| `max_pages` | Integer | No | `1` | Maximum number of listing pagination pages to process. Must be at least `1`. |
-| `proxyConfiguration` | Object | No | `{"useApifyProxy": false}` | Optional Apify Proxy configuration for connections that are rate-limited. |
+| `start_url` | String | No | `https://us.puma.com/us/en/men/shoes` | Puma category, search, or country listing URL. The URL also sets the country and language context when it contains them. |
+| `results_wanted` | Integer | No | `20` | Maximum number of product records to save. Minimum `1`. |
+| `max_pages` | Integer | No | `1` | Maximum number of listing pages to process. Minimum `1`. |
+| `proxyConfiguration` | Object | No | `{"useApifyProxy": false}` | Optional Apify Proxy configuration if repeated runs need different connections. |
 
-The actor input schema does not provide a multiple-URL array, keyword field, price filter, brand filter, or configurable page-size field. Use the appropriate Puma listing URL to express the category or search target.
+The input accepts one starting URL per run. There is no multiple-URL array, keyword field, price filter, brand filter, or configurable page size. Use the Puma listing URL to express the category, search term, or storefront you want.
 
-## Usage Examples
+## Example runs
 
-### Basic Category Extraction
+### Scrape a Puma category page
 
-Collect up to 20 products from Puma's men's shoes category:
+Collect up to 20 products from the men's shoes category:
 
 ```json
 {
@@ -101,9 +108,9 @@ Collect up to 20 products from Puma's men's shoes category:
 }
 ```
 
-### Search URL Collection
+### Scrape Puma search results
 
-Collect products returned by a Puma search URL. Search parameters remain part of the URL:
+Search terms live in the URL. This run collects up to 50 products across three pages:
 
 ```json
 {
@@ -113,24 +120,23 @@ Collect products returned by a Puma search URL. Search parameters remain part of
 }
 ```
 
-### Larger Run with Apify Proxy
+### Use a different Puma storefront
 
-Process more listing pages and enable the optional proxy configuration when repeated requests need additional connection support:
+The URL sets the locale, so prices and product names come from that storefront. This German example returns prices in euros:
 
 ```json
 {
-  "start_url": "https://de.puma.com/de/de/herren/schuhe",
+  "start_url": "https://eu.puma.com/de/de/herren/schuhe",
   "results_wanted": 100,
-  "max_pages": 5,
-  "proxyConfiguration": {
-    "useApifyProxy": true
-  }
+  "max_pages": 5
 }
 ```
 
-## Sample Output
+Use the country domain and language path that the Puma site itself uses. US and EU storefronts are verified with this Actor. UK, Canada, and Australia use the same URL pattern, so start with a small batch when you switch storefronts.
 
-This illustrative dataset item shows the main fields returned for a Puma product variant. Optional fields are omitted when Puma does not provide them:
+## Sample output
+
+A real record from the default men's shoes run, with two of the returned color options shown to keep the example short:
 
 ```json
 {
@@ -141,103 +147,108 @@ This illustrative dataset item shows the main fields returned for a Puma product
   "category_id": "mens-shoes",
   "category_name": "Men's Shoes and Sneakers",
   "page_offset": 0,
-  "product_id": "198556306179",
-  "variant_id": "198556306179",
-  "master_id": "308762",
-  "sku": "198556306179",
-  "product_url": "https://us.puma.com/us/en/pd/scuderia-ferrari-trinity-2-mens-sneakers/308762?swatch=07",
-  "name": "Scuderia Ferrari Trinity 2 Men's Sneakers",
-  "brand": "Ferrari",
-  "color_name": "PUMA Black-Speed Yellow",
-  "color_code": "07",
+  "product_id": "197670315807",
+  "variant_id": "197670315807",
+  "master_id": "398846",
+  "sku": "398846_01",
+  "ean": "4067979315715",
+  "product_url": "https://us.puma.com/us/en/pd/speedcat-og-men-s-sneakers/398846?swatch=01",
+  "name": "Speedcat OG Men's Sneakers",
+  "header": "Speedcat OG",
+  "sub_header": "Men's Sneakers",
+  "brand": "Speedcat",
+  "color_name": "PUMA Black-PUMA White",
+  "color_code": "01",
   "orderable": true,
-  "price_regular": 103,
-  "price_sale": 103,
-  "rating": 0,
-  "review_count": 0,
+  "orderable_color_count": 10,
+  "app_exclusive": false,
+  "price_regular": 100,
+  "price_sale": 100,
+  "price_best": 0,
+  "price_tax": 0,
+  "price_tax_rate": 0,
+  "rating": 4.1,
+  "review_count": 34,
   "badge_labels": [
-    "New"
+    "Best Seller"
   ],
-  "image_url": "https://images.puma.com/image/upload/f_auto,q_auto,b_rgb:fafafa,w_2000,h_2000/global/308762/07/sv01/fnd/PNA/fmt/png/Scuderia-Ferrari-Trinity-2-Men's-Sneakers",
-  "scraped_at": "2026-04-01T10:55:22.102Z"
+  "image_url": "https://images.puma.com/image/upload/f_auto,q_auto,b_rgb:fafafa,w_2000,h_2000/global/398846/01/sv01/fnd/PNA/fmt/png/Speedcat-OG-Men's-Sneakers",
+  "image_vertical_url": "https://images.puma.com/image/upload/f_auto,q_auto,t_vertical_product/global/398846/01/sv01/fnd/PNA/fmt/png/Speedcat-OG-Men's-Sneakers",
+  "image_alt": "Speedcat OG Men's Sneakers, PUMA Black-PUMA White, 01",
+  "all_image_urls": [
+    "https://images.puma.com/image/upload/f_auto,q_auto,b_rgb:fafafa,w_2000,h_2000/global/398846/01/sv01/fnd/PNA/fmt/png/Speedcat-OG-Men's-Sneakers"
+  ],
+  "color_options": [
+    {
+      "name": "PUMA Black-PUMA White",
+      "value": "01",
+      "image_url": "https://images.puma.net/images/398846/01/sv01/fnd/PNA/w/80/h/80/"
+    },
+    {
+      "name": "For All Time Red-PUMA White",
+      "value": "02",
+      "image_url": "https://images.puma.net/images/398846/02/sv01/fnd/PNA/w/80/h/80/"
+    }
+  ],
+  "scraped_at": "2026-12-05T09:42:15.404Z"
 }
 ```
 
-## Data-quality behavior and limitations
+## What affects the results?
 
-- **Empty values are omitted** - Null, blank, and empty nested values are removed from each dataset item. A missing key generally means the source did not provide a value for that product.
-- **Pricing and review recovery** - When listing data contains missing or zero price or review values, the Actor attempts to recover them from available product-level data. Recovery is best effort and the original value may remain missing or zero.
-- **Variant-level records** - The dataset is based on listing variants. Similar products in different colors or variants can therefore appear as separate records when Puma returns them separately.
-- **Duplicate control** - Records are deduplicated using variant or product identifiers during a run.
-- **Result counts are maximums** - `results_wanted` is a cap, not a guarantee. The final dataset can contain fewer records if the listing has fewer products, pagination ends, records cannot be mapped, or `max_pages` is reached.
-- **Source-dependent fields** - Ratings, reviews, prices, promotions, sizes, images, and orderability can vary by country, language, product, and storefront state.
-- **Listing-focused collection** - The supported workflow starts from Puma listing URLs. The input does not accept a list of product detail URLs or provide separate detail-page filters.
-- **Public-page changes** - Puma can change listing availability, URLs, fields, or storefront behavior. Check a small run after changing URL patterns and report persistent issues through the Actor page.
+- Missing fields mean Puma did not return that value for the product. Compare a few records before treating an absent field as a run problem.
+- `results_wanted` is a cap, not a guarantee. The dataset can be smaller if the listing has fewer products, pagination ends, or `max_pages` is reached first.
+- Prices are numeric amounts in the storefront currency. The currency itself is not a field, so label it yourself when you mix storefronts.
+- Size groups are included only when the listing returns them. Some category listings return no size data even though the product page has sizes.
+- On search runs, missing or zero price and review values are filled from product-level data when Puma makes it available. Recovery is best effort.
+- Records are deduplicated by variant or product identifier within a run.
+- Puma can change listing URLs, availability, and fields. Re-check a small run after changing the URL pattern.
 
-## Tips for Best Results
+## How do you export or connect the data?
 
-- Use a complete Puma listing URL that already represents the category or search you want to analyze.
-- Start with `results_wanted: 20` and `max_pages: 1` to validate the dataset before increasing the run size.
-- Use `max_pages` to control how far pagination proceeds; the Actor uses a fixed internal page request size.
-- For country-specific research, use the relevant Puma country and language URL rather than relying on a different storefront.
-- Treat absent optional fields as source-data limitations instead of assuming the entire record failed.
-- For recurring price or catalog monitoring, compare datasets from scheduled runs using stable identifiers such as `product_id`, `variant_id`, `master_id`, and `sku`.
+[Apify datasets](https://docs.apify.com/storage/dataset) can be downloaded as JSON, CSV, Excel, XML, and other formats supported by the platform. The dataset also works with Apify integrations such as Google Sheets, Airtable, Make, Zapier, webhooks, and the Apify API for scheduled catalog or price monitoring.
 
-## Integrations and Export Formats
+## Frequently asked questions
 
-- **Google Sheets** - Review product prices, ratings, and assortment changes in a spreadsheet.
-- **Airtable** - Maintain a searchable catalog of Puma variants and product links.
-- **Make or Zapier** - Send new dataset results into ecommerce workflows and alerts.
-- **Webhooks** - Trigger downstream processing after an Apify run completes.
-- **Apify API** - Retrieve run and dataset data programmatically.
+### Which Puma URLs work?
 
-Apify datasets can be exported as JSON, CSV, Excel, XML, and other formats supported by the platform.
+Public category, search, and country listing URLs. Verified examples are `https://us.puma.com/us/en/men/shoes`, `https://us.puma.com/us/en/search?q=running`, and `https://eu.puma.com/de/de/herren/schuhe`.
 
-## Frequently Asked Questions
+### Can I pass more than one Puma URL?
 
-### What Puma URLs are supported?
+No. The input takes one `start_url` per run. Start separate runs or schedules for other URLs.
 
-Puma category, search, tag, and country-level listing URLs are supported through `start_url`. Use a public listing URL that matches the products you want to collect.
+### Can I collect Puma search results?
 
-### Can I provide multiple Puma URLs in one run?
-
-No. The input schema accepts one `start_url` per run. Run the Actor separately for additional URLs or create separate scheduled runs.
-
-### Can I scrape Puma search results?
-
-Yes. Provide a Puma search URL, such as a URL containing a `q` query parameter, in `start_url`.
-
-### Can I export Puma data to CSV or Excel?
-
-Yes. Apify dataset results can be downloaded as CSV, Excel, JSON, XML, and other supported formats.
+Yes. Paste a Puma search URL with its query string, for example `https://us.puma.com/us/en/search?q=running`.
 
 ### Why is a field missing from one product?
 
-Puma does not publish every field for every listing, and the Actor removes empty values. Check the product's available source data and compare several records before treating a missing field as a run problem.
+Puma does not publish every field for every listing, and empty values are removed. Check the source product page and compare several records before treating it as a run problem.
 
-### Does the Actor guarantee a specific number of products?
+### Does the Actor return a fixed number of products?
 
-No. `results_wanted` sets the maximum target. The actual count depends on products returned by the selected listing, the `max_pages` limit, deduplication, and available source data.
+No. `results_wanted` is the maximum. The final count depends on the listing, the page limit, deduplication, and what Puma returns.
 
-### Can I run this Actor on a schedule?
+### Are prices converted to one currency?
 
-Yes. Use Apify Schedules to create recurring catalog, pricing, or merchandising snapshots.
+No. Prices are returned as numbers in the currency of the storefront in the URL. A US URL and an EU URL produce amounts in different currencies.
 
-### Is it legal to collect Puma listing data?
+### Can I run it on a schedule?
 
-You are responsible for complying with Puma's terms, applicable laws, privacy requirements, and any restrictions related to the data you collect. Use the Actor for legitimate, responsible data collection from publicly available listings.
+Yes. Use [Apify Schedules](https://docs.apify.com/actors/running/schedules) for recurring catalog, price, or assortment snapshots, and compare runs with `product_id`, `variant_id`, `master_id`, and `sku`.
 
 ## Related Actors
 
-- [Namshi Product Scraper](https://apify.com/shahidirfan/namshi-product-scraper) - Collect product listings, prices, discounts, ratings, and stock signals from Namshi.
-- [AliExpress Scraper](https://apify.com/shahidirfan/aliexpress-scraper) - Extract product, pricing, review, seller, and shipping data from AliExpress.
-- [Farfetch Pricing Scraper](https://apify.com/shahidirfan/farfetch-pricing-scraper) - Collect fashion product pricing, availability, brand, and variation data from Farfetch.
-- [Trendyol Product Scraper](https://apify.com/shahidirfan/trendyol-product-scraper) - Gather product, seller, pricing, rating, category, and image data from Trendyol search pages.
+- [Namshi Product Scraper](https://apify.com/shahidirfan/namshi-product-scraper) collects product listings, prices, discounts, ratings, and stock signals from Namshi.
+- [AliExpress Scraper](https://apify.com/shahidirfan/aliexpress-scraper) extracts product, pricing, review, seller, and shipping data from AliExpress.
+- [Farfetch Pricing Scraper](https://apify.com/shahidirfan/farfetch-pricing-scraper) collects fashion pricing, availability, brand, and variation data from Farfetch.
+- [Trendyol Product Scraper](https://apify.com/shahidirfan/trendyol-product-scraper) gathers product, seller, pricing, rating, category, and image data from Trendyol search pages.
 
 ## Support
 
-For issues or feature requests, use the Issues tab on the Actor page in Apify Console. Include the input URL, run details, and an example of the missing or unexpected output when reporting a problem.
+Report issues or request features through the Issues tab on the Actor page in Apify Console. Include the input URL, the run details, and an example of the missing or unexpected output.
 
-## Legal Notice
+## Legal notice
 
-This Actor is intended for legitimate collection and analysis of publicly available Puma listing data. You are responsible for complying with Puma's terms of service, applicable laws, privacy rules, and your organization's data-governance requirements.
+This Actor is intended for legitimate collection and analysis of publicly available Puma listing data. You are responsible for complying with Puma's terms of service, applicable laws, privacy rules, and your organization's data governance requirements.

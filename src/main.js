@@ -1,7 +1,5 @@
-import { existsSync, readFileSync } from 'node:fs';
-
 import { Actor, log } from 'apify';
-import { gotScraping } from 'got-scraping';
+import { Impit } from 'impit';
 
 const DEFAULT_START_URL = 'https://us.puma.com/us/en/men/shoes';
 const DEFAULT_RESULTS_WANTED = 20;
@@ -10,10 +8,8 @@ const DEFAULT_ORIGIN = 'https://us.puma.com';
 const DEFAULT_CATEGORY_PATH = '/men/shoes';
 const DEFAULT_SEARCH_SORT = 'default';
 const MAX_SEARCH_TERM_LENGTH = 40;
-const USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:147.0) Gecko/20100101 Firefox/147.0';
-const GRAPHQL_CLIENT_NAME = 'nitro-fe';
-const GRAPHQL_CLIENT_VERSION = '5050c04b52ebc1f4eb114509fb33d303b5172b81';
-const GRAPHQL_HEADER_PROFILES = ['full', 'noClientMeta', 'minimal'];
+const MAX_REQUEST_ATTEMPTS = 3;
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
 
 const GUEST_LOGON_QUERY = `
 mutation GuestLogon {
@@ -415,17 +411,6 @@ const toPositiveInt = (value, fallback) => {
     return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 };
 
-const loadInputJsonFallback = () => {
-    if (!existsSync('INPUT.json')) return {};
-    try {
-        const parsed = JSON.parse(readFileSync('INPUT.json', 'utf8'));
-        return parsed && typeof parsed === 'object' ? parsed : {};
-    } catch (error) {
-        log.warning(`Could not parse INPUT.json fallback: ${error.message}`);
-        return {};
-    }
-};
-
 const toPumaUrl = (startUrlInput) => {
     const provided = typeof startUrlInput === 'string' ? startUrlInput.trim() : '';
     const raw = provided || DEFAULT_START_URL;
@@ -544,11 +529,11 @@ const buildHeaders = (context, operationName, tokenPayload) => {
     const headers = {
         accept: 'application/graphql-response+json, application/graphql+json, application/json',
         'content-type': 'application/json',
+        origin: context.origin,
+        referer: context.startUrl,
         'x-operation-name': operationName,
         locale: context.locale,
         'puma-request-source': 'web',
-        referer: context.startUrl,
-        'user-agent': USER_AGENT,
     };
 
     if (tokenPayload?.accessToken) headers.authorization = `Bearer ${tokenPayload.accessToken}`;
@@ -559,84 +544,106 @@ const buildHeaders = (context, operationName, tokenPayload) => {
     return headers;
 };
 
-const buildHeadersByProfile = (context, operationName, tokenPayload, profile) => {
-    const headers = buildHeaders(context, operationName, tokenPayload);
+const sleep = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
 
-    if (profile === 'full') {
-        headers['x-graphql-client-name'] = GRAPHQL_CLIENT_NAME;
-        headers['x-graphql-client-version'] = GRAPHQL_CLIENT_VERSION;
-        return headers;
-    }
+let client;
+const session = { cookie: undefined, checked: false };
 
-    if (profile === 'noClientMeta') {
-        return headers;
-    }
-
-    return {
-        accept: 'application/json',
-        'content-type': 'application/json',
-        authorization: headers.authorization,
-        referer: headers.referer,
-        'user-agent': headers['user-agent'],
-    };
+const captureCookies = (headers) => {
+    const list = typeof headers?.getSetCookie === 'function' ? headers.getSetCookie() : [headers?.get('set-cookie')];
+    const pairs = (list || [])
+        .filter(Boolean)
+        .map((value) => value.split(';')[0].trim())
+        .filter(Boolean);
+    return pairs.length ? pairs.join('; ') : undefined;
 };
 
-const graphqlRequest = async ({ endpoint, headers, payload, proxyConfiguration }) => {
-    const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
-
-    const response = await gotScraping.post(endpoint, {
-        headers,
-        body: JSON.stringify(payload),
-        proxyUrl,
-        throwHttpErrors: false,
-        timeout: { request: 60_000 },
-        retry: { limit: 1 },
-    });
-
-    const statusCode = response.statusCode ?? response.status ?? 0;
-    const body = response.body || '';
-    if (statusCode >= 400) {
-        throw new Error(`GraphQL HTTP ${statusCode}: ${String(body).slice(0, 300)}`);
-    }
-
+// Puma's edge answers GraphQL POSTs without a session cookie with a 503 first-byte timeout.
+const refreshSessionCookie = async (context) => {
+    session.checked = true;
     try {
-        return JSON.parse(body);
+        const response = await client.fetch(`${context.origin}/robots.txt`);
+        if (!response.ok) {
+            log.warning(`Session bootstrap returned HTTP ${response.status}.`);
+            return;
+        }
+        session.cookie = captureCookies(response.headers);
     } catch (error) {
-        throw new Error(`GraphQL returned invalid JSON: ${error.message}`);
+        session.checked = false;
+        log.warning(`Session bootstrap failed: ${error.message}`);
     }
 };
 
 const extractErrorCodes = (errors) =>
     Array.isArray(errors) ? errors.map((error) => error?.extensions?.code || error?.message).filter(Boolean) : [];
 
-const graphqlRequestWithAutoHeaders = async ({
-    context,
-    operationName,
-    tokenPayload,
-    payload,
-    proxyConfiguration,
-}) => {
+const graphqlRequest = async ({ context, operationName, tokenPayload, payload }) => {
     let lastError;
 
-    for (const profile of GRAPHQL_HEADER_PROFILES) {
+    for (let attempt = 1; attempt <= MAX_REQUEST_ATTEMPTS; attempt++) {
+        if (!session.cookie && !session.checked) await refreshSessionCookie(context);
+
+        const headers = buildHeaders(context, operationName, tokenPayload);
+        if (session.cookie) headers.cookie = session.cookie;
+
+        let response;
         try {
-            return await graphqlRequest({
-                endpoint: context.endpoint,
-                headers: buildHeadersByProfile(context, operationName, tokenPayload, profile),
-                payload,
-                proxyConfiguration,
+            response = await client.fetch(context.endpoint, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify(payload),
             });
         } catch (error) {
             lastError = error;
-            log.warning(`GraphQL call "${operationName}" failed with header profile "${profile}": ${error.message}`);
+        }
+
+        if (response) {
+            const body = await response.text();
+            if (response.ok) {
+                let parsed;
+                try {
+                    parsed = JSON.parse(body);
+                } catch (error) {
+                    throw new Error(`GraphQL returned invalid JSON: ${error.message}`);
+                }
+
+                const errorCodes = extractErrorCodes(parsed?.errors);
+                if (errorCodes.includes('INTERNAL_SERVER_ERROR') && attempt < MAX_REQUEST_ATTEMPTS) {
+                    lastError = new Error(`GraphQL error: ${errorCodes.join(', ')}`);
+                    log.warning(`GraphQL call "${operationName}" attempt ${attempt}/${MAX_REQUEST_ATTEMPTS} failed: ${lastError.message}`);
+                    await sleep(1000 * attempt + Math.random() * 500);
+                    continue;
+                }
+
+                return parsed;
+            }
+
+            lastError = new Error(`GraphQL HTTP ${response.status}: ${body.slice(0, 300)}`);
+            if (!RETRYABLE_STATUS.has(response.status)) throw lastError;
+
+            if (response.status === 503) {
+                session.cookie = undefined;
+                session.checked = false;
+            }
+            if (attempt < MAX_REQUEST_ATTEMPTS) {
+                const retryAfter = Number.parseInt(response.headers.get('retry-after') || '', 10);
+                const delay = Number.isFinite(retryAfter) && retryAfter > 0
+                    ? Math.min(retryAfter, 30) * 1000
+                    : 1000 * attempt + Math.random() * 500;
+                log.warning(`GraphQL call "${operationName}" attempt ${attempt}/${MAX_REQUEST_ATTEMPTS} failed: ${lastError.message}`);
+                await sleep(delay);
+            }
+        } else if (attempt < MAX_REQUEST_ATTEMPTS) {
+            log.warning(`GraphQL call "${operationName}" attempt ${attempt}/${MAX_REQUEST_ATTEMPTS} failed: ${lastError.message}`);
+            await sleep(1000 * attempt + Math.random() * 500);
         }
     }
 
     throw lastError || new Error(`GraphQL call "${operationName}" failed.`);
 };
 
-const fetchGuestToken = ({ context, proxyConfiguration }) =>
-    graphqlRequestWithAutoHeaders({
+const fetchGuestToken = ({ context }) =>
+    graphqlRequest({
         context,
         operationName: 'GuestLogon',
         payload: {
@@ -644,11 +651,10 @@ const fetchGuestToken = ({ context, proxyConfiguration }) =>
             query: GUEST_LOGON_QUERY,
             variables: {},
         },
-        proxyConfiguration,
     });
 
-const fetchCategoryPage = ({ context, tokenPayload, categoryPath, offset, limit, proxyConfiguration }) =>
-    graphqlRequestWithAutoHeaders({
+const fetchCategoryPage = ({ context, tokenPayload, categoryPath, offset, limit }) =>
+    graphqlRequest({
         context,
         operationName: 'CategoryPLP',
         tokenPayload,
@@ -662,11 +668,10 @@ const fetchCategoryPage = ({ context, tokenPayload, categoryPath, offset, limit,
                 preview: { global: false },
             },
         },
-        proxyConfiguration,
     });
 
-const fetchSearchPage = ({ context, tokenPayload, searchTerm, offset, limit, proxyConfiguration }) =>
-    graphqlRequestWithAutoHeaders({
+const fetchSearchPage = ({ context, tokenPayload, searchTerm, offset, limit }) =>
+    graphqlRequest({
         context,
         operationName: 'ProductSearch',
         tokenPayload,
@@ -679,7 +684,6 @@ const fetchSearchPage = ({ context, tokenPayload, searchTerm, offset, limit, pro
                 limit,
             },
         },
-        proxyConfiguration,
     });
 
 const fetchSearchProductsPage = ({
@@ -689,9 +693,8 @@ const fetchSearchProductsPage = ({
     searchSort,
     startIndex,
     limit,
-    proxyConfiguration,
 }) =>
-    graphqlRequestWithAutoHeaders({
+    graphqlRequest({
         context,
         operationName: 'searchProducts',
         tokenPayload,
@@ -710,11 +713,10 @@ const fetchSearchProductsPage = ({
                 },
             },
         },
-        proxyConfiguration,
     });
 
-const fetchPdpRecovery = ({ context, tokenPayload, masterId, proxyConfiguration }) =>
-    graphqlRequestWithAutoHeaders({
+const fetchPdpRecovery = ({ context, tokenPayload, masterId }) =>
+    graphqlRequest({
         context,
         operationName: 'PDP',
         tokenPayload,
@@ -723,7 +725,6 @@ const fetchPdpRecovery = ({ context, tokenPayload, masterId, proxyConfiguration 
             query: PDP_RECOVERY_QUERY,
             variables: { id: String(masterId) },
         },
-        proxyConfiguration,
     });
 
 const pickFirstValue = (...values) => {
@@ -958,19 +959,19 @@ const extractRecoveryFieldsFromPdpVariant = (variant, product) =>
 await Actor.init();
 
 try {
-    const actorInput = (await Actor.getInput()) || {};
-    const fallbackInput = loadInputJsonFallback();
-    const input = { ...fallbackInput, ...actorInput };
+    const input = (await Actor.getInput()) || {};
     const startUrlInput = input.start_url || input.startUrl;
     const context = parsePumaContext(startUrlInput);
     const resultsWanted = toPositiveInt(input.results_wanted, DEFAULT_RESULTS_WANTED);
     const pageSize = 24;
     const maxPages = toPositiveInt(input.max_pages, DEFAULT_MAX_PAGES);
-    const proxyConfiguration = input.proxyConfiguration
+    const proxyConfiguration = input.proxyConfiguration?.useApifyProxy || input.proxyConfiguration?.proxyUrls?.length
         ? await Actor.createProxyConfiguration(input.proxyConfiguration)
         : undefined;
+    const proxyUrl = proxyConfiguration ? await proxyConfiguration.newUrl() : undefined;
+    client = new Impit({ browser: 'chrome', ...(proxyUrl && { proxyUrl }) });
 
-    let guestLogonResponse = await fetchGuestToken({ context, proxyConfiguration });
+    let guestLogonResponse = await fetchGuestToken({ context });
     const guestErrorCodes = extractErrorCodes(guestLogonResponse?.errors);
     if (guestErrorCodes.length) throw new Error(`GuestLogon failed: ${guestErrorCodes.join(', ')}`);
 
@@ -1013,7 +1014,6 @@ try {
                     searchSort: activeSearchSort,
                     startIndex: offset,
                     limit,
-                    proxyConfiguration,
                 });
             } else {
                 pageResponse = await fetchSearchPage({
@@ -1022,7 +1022,6 @@ try {
                     searchTerm: activeSearchTerm,
                     offset,
                     limit,
-                    proxyConfiguration,
                 });
             }
         } else {
@@ -1032,14 +1031,13 @@ try {
                 categoryPath: activeCategoryPath,
                 offset,
                 limit,
-                proxyConfiguration,
             });
         }
 
         let errorCodes = extractErrorCodes(pageResponse?.errors);
         if (errorCodes.includes('UNAUTHENTICATED')) {
             log.warning(`${sourceMode} request unauthenticated. Refreshing guest token.`);
-            guestLogonResponse = await fetchGuestToken({ context, proxyConfiguration });
+            guestLogonResponse = await fetchGuestToken({ context });
             tokenPayload = guestLogonResponse?.data?.guestLogon;
 
             if (sourceMode === 'search') {
@@ -1051,7 +1049,6 @@ try {
                         searchSort: activeSearchSort,
                         startIndex: offset,
                         limit,
-                        proxyConfiguration,
                     });
                 } else {
                     pageResponse = await fetchSearchPage({
@@ -1060,7 +1057,6 @@ try {
                         searchTerm: activeSearchTerm,
                         offset,
                         limit,
-                        proxyConfiguration,
                     });
                 }
             } else {
@@ -1070,7 +1066,6 @@ try {
                     categoryPath: activeCategoryPath,
                     offset,
                     limit,
-                    proxyConfiguration,
                 });
             }
             errorCodes = extractErrorCodes(pageResponse?.errors);
@@ -1088,8 +1083,6 @@ try {
             throw new Error(`${sourceMode} query failed: ${errorCodes.join(', ')}`);
         }
 
-        // DEBUG: print response
-        log.debug(`API response snippet: ${JSON.stringify(pageResponse).slice(0, 500)}`);
 
         const category = sourceMode === 'category' ? pageResponse?.data?.categoryByUrl : undefined;
         let nodes = [];
@@ -1229,7 +1222,6 @@ try {
                                 context,
                                 tokenPayload: tokenSnapshot,
                                 masterId,
-                                proxyConfiguration,
                             });
                             if (extractErrorCodes(pdpResponse?.errors).length) return null;
                             return pdpResponse?.data?.product;
@@ -1284,7 +1276,6 @@ try {
                         searchTerm: activeSearchTerm,
                         offset,
                         limit,
-                        proxyConfiguration,
                     });
                     const legacyErrors = extractErrorCodes(legacyRecoveryResponse?.errors);
                     if (!legacyErrors.length) {
@@ -1375,6 +1366,8 @@ try {
     }
 
     log.info(`Finished Puma extraction. Saved ${totalSaved} products.`);
-} finally {
     await Actor.exit();
+} catch (error) {
+    log.error(`Puma extraction failed: ${error.message}`);
+    await Actor.exit({ exitCode: 1 });
 }

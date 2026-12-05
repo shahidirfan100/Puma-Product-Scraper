@@ -1,13 +1,16 @@
 FROM alpine:latest
 
-RUN apk add --no-cache nodejs npm
+RUN apk add --no-cache nodejs npm ca-certificates
 
 RUN addgroup app && adduser app -G app -D
 WORKDIR /home/app
 USER app
 
 COPY --chown=app:app package*.json ./
-RUN npm install --omit=dev && npm cache clean --force
+RUN npm --quiet set progress=false \
+    && npm install --omit=dev \
+    && node -e "import('impit').then(m => console.log('impit OK:', Object.keys(m)))" \
+    && npm cache clean --force
 
 COPY --chown=app:app . ./
 
